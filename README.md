@@ -131,8 +131,9 @@ through `ModelCallback`.
 
 ## Requirements
 
-- An **AMD GPU** supported by ROCm. The container targets `gfx942`; change
-  `GPU_TARGETS` in the `Dockerfile` for your architecture.
+- An **AMD GPU** supported by ROCm. The container targets `gfx90a` (MI210/MI250);
+  change `GPU_TARGETS` in the `Dockerfile` for your architecture (e.g. `gfx942`
+  for MI300).
 - **ROCm** (the container is based on ROCm 7.2; the CMake logic also handles the
   6.4.4 package layout) providing:
   - the **HIP** runtime and the AMD LLVM/Clang toolchain (used to compile the HIP
@@ -154,7 +155,7 @@ builds MIGraphX and rocDecode from source on top of an official ROCm image.
 ### 1. Build the container
 
 ```bash
-docker build -t videopipe:src72 .
+docker build --build-arg GPU_TARGETS=gfx90a -t videopipe:src72 .
 docker run -it --rm \
   --device=/dev/kfd --device=/dev/dri \
   --group-add video --security-opt seccomp=unconfined \
@@ -162,12 +163,19 @@ docker run -it --rm \
   videopipe:src72
 ```
 
-Alternatively, `run_docker.sh` builds the image (tagged `videopipe:src72`) if it
-does not already exist and drops you into a container with the repo bind-mounted
-at `/workspace/videopipe`:
+The `GPU_TARGETS` build arg selects the GPU architecture MIGraphX is compiled
+for (defaults to `gfx90a` for MI210/MI250; use `gfx942` for MI300, or a
+semicolon-separated list such as `"gfx90a;gfx942"` for a multi-target image).
+
+Alternatively, `run_docker.sh` builds the image (tagged
+`videopipe:src72-<arch>`) if it does not already exist and drops you into a
+container with the repo bind-mounted at `/workspace/videopipe`. The architecture
+can be passed as the first argument or via the `GPU_TARGETS` env var (defaults to
+`gfx90a`):
 
 ```bash
-./run_docker.sh
+./run_docker.sh            # builds for gfx90a (MI210/MI250)
+./run_docker.sh gfx942     # builds for MI300
 ```
 
 ### 2. Build the project
@@ -279,7 +287,7 @@ you are most likely to change:
 | Inference target device | `model.set_target_device("gpu")` |
 | Decoder / model thread counts | `decode_scheduler.init(...)`, `model.init(...)` |
 | Detection thresholds | `ModelYolo::set_threshold`, `ModelYolo::set_iou_threshold` (defaults `0.25` / `0.45`) |
-| GPU target architecture | `GPU_TARGETS` in the `Dockerfile` |
+| GPU target architecture | `GPU_TARGETS` build arg (`--build-arg GPU_TARGETS=...` or `./run_docker.sh <arch>`; defaults to `gfx90a`) |
 | ROCm install location | `ROCM_PATH` (env var or `-DROCM_PATH=...`) |
 | FPS/IPS benchmark build | `-DPERF_COUNTERS=ON` (enables the `PERF_COUNTERS` branch in `src/main.cpp`) |
 
