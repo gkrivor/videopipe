@@ -1,6 +1,7 @@
 #include "model_scheduler.hpp"
 #include <stdexcept>
 #include <thread>
+#include <chrono>
 #include <condition_variable>
 #include <filesystem>
 #include <algorithm>
@@ -63,23 +64,27 @@ void ModelScheduler::thread_func(ModelThread* descriptor) {
     while (!descriptor->m_stop) {
         void* batch_data = get_available_batch();
         if (batch_data != nullptr) {
-            if (descriptor->m_stop) break;
+            // Once a batch is acquired it is marked in-flight; always run it to
+            // completion and release it so it is not stranded (which would keep
+            // has_tasks() true forever).
             pre_process(this, &onnx_program, batch_data);
-            if (descriptor->m_stop) break;
             do_inference(this, &onnx_program, batch_data);
-            if (descriptor->m_stop) break;
 
             ModelCallback model_callback_data;
             post_process(model_callback_data, batch_data);
-            if (descriptor->m_stop) break;
 
             for (auto& [callback_func, call_data] : m_model_callbacks) {
                 callback_func(model_callback_data, call_data);
                 if (model_callback_data.m_stop) break;
             }
+
+            release_batch(batch_data);
         } else {
+            // Wait for new input, but time out so we re-poll: this flushes the
+            // tail batch after drain() and is robust to missed notifications.
             std::unique_lock<std::mutex> lock(descriptor->m_mutex);
-            descriptor->m_cv.wait(lock, [descriptor] { return descriptor->m_ready || descriptor->m_stop; });
+            descriptor->m_cv.wait_for(lock, std::chrono::milliseconds(2),
+                [descriptor] { return descriptor->m_ready || descriptor->m_stop; });
             descriptor->m_ready = false;
         }
     }
@@ -180,9 +185,11 @@ std::pair<ModelCallbackFunc, void*> ModelScheduler::pop_output_callback() {
 }
 
 void ModelScheduler::lock() {
-    if (m_locked) {
-        throw std::runtime_error("ModelScheduler is already locked");
-    }
+    // Blocks until the mutex is acquired. lock()/unlock() are called
+    // concurrently from decoder-callback threads (lock_input/unlock_input) and
+    // model worker threads (get_available_batch), so contention is expected and
+    // must serialize rather than abort. m_locked is only tracked (under the
+    // mutex) for is_locked() reporting.
     m_guard = std::make_unique<std::lock_guard<std::mutex>>(m_mutex);
     m_locked = true;
 }
@@ -197,6 +204,13 @@ void ModelScheduler::unlock() {
 
 bool ModelScheduler::is_locked() {
     return m_locked;
+}
+
+void ModelScheduler::drain() {
+    lock();
+    m_draining = true;
+    unlock();
+    process_input();
 }
 
 void ModelScheduler::process_input() {

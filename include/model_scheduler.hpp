@@ -19,6 +19,8 @@ protected:
     std::mutex m_mutex;
     std::unique_ptr<std::lock_guard<std::mutex>> m_guard;
     bool m_locked = false;
+    bool m_draining = false;
+    size_t m_inflight_count = 0;
     int m_device_id = 0;
     size_t m_batch_size = 1;
     std::string m_model_path;
@@ -35,6 +37,10 @@ protected:
     virtual void post_process(ModelCallback& callback_data, void* data) = 0;
     virtual void* get_available_batch() = 0;
     virtual void do_inference(ModelScheduler* scheduler, migraphx::program* program, void* data) = 0;
+    // Return a processed batch to the idle pool. Default is a no-op for models
+    // that recycle batches inside post_process(); ModelYolo overrides it to
+    // reset the batch state under the scheduler lock.
+    virtual void release_batch(void* data) { (void)data; }
     void thread_func(ModelThread* descriptor);
     void stop();
     virtual void warm_up(migraphx::program* program) = 0;
@@ -56,6 +62,9 @@ public:
     void lock();
     void unlock();
     bool is_locked();
+    // Signals end-of-stream: allows worker threads to flush partially filled
+    // batches so the last frames are inferred instead of being stranded.
+    void drain();
     virtual void* lock_input(uint16_t& batch_index) = 0;
     virtual void unlock_input(void* batch, uint16_t batch_index) = 0;
     void process_input();

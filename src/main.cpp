@@ -3,12 +3,36 @@
 #include "decode_scheduler.hpp"
 #include "decoder_context.hpp"
 #include <iostream>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <vector>
 #include <hip/hip_runtime.h>
 #include "model_resnet18.hpp"
 #include "model_callback.hpp"
 #include "model_yolo.hpp"
 
 #ifndef PERF_COUNTERS
+
+// Aggregates detections across the whole run. inference_done() is invoked from
+// multiple model worker threads, so all access is guarded by m_mutex.
+struct DetectionStats {
+    std::mutex m_mutex;
+    std::map<uint16_t, uint64_t> m_count_by_class;   // class id -> total detections
+};
+
+DetectionStats g_stats;
+
+void print_detection_stats() {
+    std::lock_guard<std::mutex> guard(g_stats.m_mutex);
+
+    std::cout << "\n===== Detection statistics =====\n";
+    for (const auto& [class_id, count] : g_stats.m_count_by_class) {
+        std::cout << ModelYolo::get_name_by_id(class_id)
+                  << ": " << count << " detection(s)\n";
+    }
+    std::cout << "================================\n";
+}
 void decoding_done(DecoderCallback& decoder_callback, void* call_data) {
     (void)call_data;
     std::cout << "decoder_context: " << decoder_callback.m_decoder_context << std::endl;
@@ -29,12 +53,20 @@ void decoding_done(DecoderCallback& decoder_callback, void* call_data) {
 
 void inference_done(ModelCallback& model_callback, void* call_data) {
     (void)call_data;
-    std::cout << "model: " << model_callback.m_model << std::endl;
-    std::cout << "decode_index: " << model_callback.m_decode_index << std::endl;
-    std::cout << "display_index: " << model_callback.m_display_index << std::endl;
-    std::cout << "model_data: " << model_callback.m_model_data << std::endl;
-    std::cout << "stop: " << model_callback.m_stop << std::endl;
-    std::cout << "user_data: " << model_callback.m_user_data << std::endl;
+
+    // For ModelYolo, m_model_data holds one detection list per frame in the batch.
+    auto* batch_detections = reinterpret_cast<
+        std::vector<std::vector<ModelYoloDetection>>*>(model_callback.m_model_data.get());
+    if (!batch_detections) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> guard(g_stats.m_mutex);
+    for (const auto& detections : *batch_detections) {
+        for (const auto& d : detections) {
+            g_stats.m_count_by_class[d.m_class_id]++;
+        }
+    }
 }
 
 int main() {
@@ -55,11 +87,24 @@ int main() {
 
     decode_scheduler.run();
 
-    while (decode_scheduler.has_tasks() || model.has_tasks()) {
+    // Wait until decoding is fully finished, then tell the model to flush any
+    // partially filled tail batch, and finally wait for inference to drain.
+    bool draining = false;
+    while (true) {
+        bool decode_busy = decode_scheduler.has_tasks();
+        if (!decode_busy && !draining) {
+            model.drain();
+            draining = true;
+        }
+        if (!decode_busy && draining && !model.has_tasks()) {
+            break;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
     std::cout << "Everything is done" << std::endl;
+
+    print_detection_stats();
 
     return 0;
 }

@@ -22,12 +22,17 @@ struct ModelInferenceDataYolo {
     std::vector<std::shared_ptr<void>> m_user_data;
     uint16_t m_size = 0;
     std::vector<bool> m_completed;
+    bool m_in_flight = false;
 };
 
 class ModelYolo : public ModelScheduler {
 private:
+    // m_batch_pool owns every batch (for reuse and cleanup). m_batch_available
+    // holds raw pointers to batches that are currently accepting frames or are
+    // full and awaiting a worker; batches handed to a worker are marked
+    // m_in_flight and removed from this list until released.
     std::vector<std::shared_ptr<ModelInferenceDataYolo>> m_batch_pool;
-    std::vector<std::shared_ptr<ModelInferenceDataYolo>> m_batch_available;
+    std::vector<ModelInferenceDataYolo*> m_batch_available;
     float m_threshold = 0.25f;
     float m_iou_threshold = 0.45f;
 
@@ -45,6 +50,7 @@ protected:
     void post_process(ModelCallback& callback_data, void* inference_data_ptr) override;
     void* get_available_batch() override;
     void do_inference(ModelScheduler* scheduler, migraphx::program* program, void* inference_data_ptr) override;
+    void release_batch(void* inference_data_ptr) override;
     void warm_up(migraphx::program* program) override;
 
 public:

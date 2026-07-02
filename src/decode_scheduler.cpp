@@ -165,7 +165,10 @@ void DecodeScheduler::stop() {
 
 bool DecodeScheduler::has_tasks() {
     for (auto* decoder : m_decoders) {
-        if (decoder->get_available_chunks() > 0) {
+        // has_tasks() also accounts for frames still being decoded/displayed,
+        // not just queued chunks, so callers don't tear down while frames are
+        // still in flight to the model.
+        if (decoder->has_tasks()) {
             return true;
         }
     }

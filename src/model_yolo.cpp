@@ -165,25 +165,53 @@ void ModelYolo::post_process(ModelCallback& callback_data, void* inference_data_
 
     callback_data.m_model_data = batch_detections_ptr;
 
-    std::fill(inference_data.m_completed.begin(), inference_data.m_completed.end(), false);
-    inference_data.m_size = 0;
-
+    // The batch is reset in release_batch() under the scheduler lock; leaving
+    // m_size/m_completed intact here so post_process can rely on m_size.
     delete[] output_data;
 }
 
 void* ModelYolo::get_available_batch() {
     lock();
-    std::shared_ptr<ModelInferenceDataYolo> found = nullptr;
+    ModelInferenceDataYolo* found = nullptr;
     for (auto it = m_batch_available.begin(); it != m_batch_available.end(); ++it) {
-        bool all_completed = std::all_of((*it)->m_completed.begin(), (*it)->m_completed.end(), [](bool v) { return v; });
-        if (all_completed && (*it)->m_size == static_cast<uint16_t>(m_batch_size)) {
-            found = *it;
+        ModelInferenceDataYolo* batch = *it;
+        if (batch->m_in_flight) {
+            continue;
+        }
+        uint16_t size = batch->m_size;
+        bool filled_completed = true;
+        for (uint16_t i = 0; i < size; ++i) {
+            if (!batch->m_completed[i]) {
+                filled_completed = false;
+                break;
+            }
+        }
+        // A full batch is always ready; when draining (end-of-stream) a
+        // partially filled batch is flushed so the last frames still run.
+        bool ready = filled_completed &&
+            (size == static_cast<uint16_t>(m_batch_size) || (m_draining && size > 0));
+        if (ready) {
+            batch->m_in_flight = true;
+            ++m_inflight_count;
             m_batch_available.erase(it);
+            found = batch;
             break;
         }
     }
     unlock();
-    return found ? found.get() : nullptr;
+    return found;
+}
+
+void ModelYolo::release_batch(void* inference_data_ptr) {
+    lock();
+    auto* batch = static_cast<ModelInferenceDataYolo*>(inference_data_ptr);
+    batch->m_size = 0;
+    std::fill(batch->m_completed.begin(), batch->m_completed.end(), false);
+    batch->m_in_flight = false;
+    if (m_inflight_count > 0) {
+        --m_inflight_count;
+    }
+    unlock();
 }
 
 void ModelYolo::do_inference(ModelScheduler* scheduler, migraphx::program* program, void* inference_data_ptr) {
@@ -248,25 +276,29 @@ std::string ModelYolo::get_name_by_id(size_t id) {
 
 void* ModelYolo::lock_input(uint16_t& batch_index) {
     lock();
-    std::shared_ptr<ModelInferenceDataYolo> found = nullptr;
+    ModelInferenceDataYolo* found = nullptr;
 
-    for (auto& batch : m_batch_available) {
-        if (batch->m_size < static_cast<uint16_t>(m_batch_size)) {
+    // Prefer the batch currently being filled (available and not yet full).
+    for (auto* batch : m_batch_available) {
+        if (!batch->m_in_flight && batch->m_size < static_cast<uint16_t>(m_batch_size)) {
             found = batch;
             break;
         }
     }
 
+    // Otherwise reuse an idle pooled batch (reset, size 0, not in flight and
+    // therefore not present in m_batch_available) and start filling it.
     if (!found) {
         for (auto& batch : m_batch_pool) {
-            if (batch->m_size < static_cast<uint16_t>(m_batch_size)) {
-                found = batch;
+            if (!batch->m_in_flight && batch->m_size == 0) {
+                found = batch.get();
                 m_batch_available.push_back(found);
                 break;
             }
         }
     }
 
+    // No batch free to fill: grow the pool.
     if (!found) {
         auto new_batch = std::make_shared<ModelInferenceDataYolo>();
         new_batch->m_input_data = allocate_input();
@@ -275,14 +307,14 @@ void* ModelYolo::lock_input(uint16_t& batch_index) {
         new_batch->m_user_data.resize(m_batch_size, nullptr);
         new_batch->m_size = 0;
         m_batch_pool.push_back(new_batch);
-        m_batch_available.push_back(new_batch);
-        found = new_batch;
+        m_batch_available.push_back(new_batch.get());
+        found = new_batch.get();
     }
 
     batch_index = found->m_size;
     found->m_size++;
     unlock();
-    return found.get();
+    return found;
 }
 
 void ModelYolo::unlock_input(void* batch, uint16_t batch_index) {
@@ -293,5 +325,8 @@ void ModelYolo::unlock_input(void* batch, uint16_t batch_index) {
 }
 
 bool ModelYolo::has_tasks() {
-    return !m_batch_available.empty();
+    lock();
+    bool result = (m_inflight_count > 0) || !m_batch_available.empty();
+    unlock();
+    return result;
 }

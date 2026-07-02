@@ -50,9 +50,6 @@ int DecoderContext::handle_decode(void* user_data, RocdecPicParams* params) {
 int DecoderContext::handle_display(void* user_data, RocdecParserDispInfo* display_info) {
     auto* ctx = static_cast<DecoderContext*>(user_data);
 
-    ctx->m_decoding_frames--;
-    ctx->m_decoded_frames++;
-
     RocdecProcParams params = {};
     params.progressive_frame = display_info->progressive_frame;
     params.top_field_first = display_info->top_field_first;
@@ -80,6 +77,12 @@ int DecoderContext::handle_display(void* user_data, RocdecParserDispInfo* displa
             break;
         }
     }
+
+    // Count the frame as complete only after its callbacks have run (e.g. the
+    // model has taken the frame), so has_tasks() stays true until every frame
+    // has actually been handed off downstream.
+    ctx->m_decoding_frames--;
+    ctx->m_decoded_frames++;
 
     return 1;
 }
